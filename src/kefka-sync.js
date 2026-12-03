@@ -348,6 +348,140 @@ Hooks.once("ready", async () => {
         await ChatMessage.create(messageData);
       }
     );
+
+    // IRC -> Foundry: turn an Effect Library effect on/off for a character.
+    //   event:   client-foundry-effect
+    //   payload: { nick, target, character, effect, action, silent }
+    //     character  the character's call name (actor "Bot call name")
+    //     effect     the library effect's NAME (the bot's flag name)
+    //     action     "on" | "off" | "toggle" (default "toggle")
+    //     silent     true = no reply (used by !flag / !removeflag, where most
+    //                flags aren't library effects and should be ignored quietly)
+    // Foundry -> IRC reply on client-foundry-effect-result (unless silent):
+    //   { nick, target, ok, message }   (message is ready to print in IRC)
+    game.kefkasync.rollDiceChannel.bind(
+      "client-foundry-effect",
+      async ({ nick, target, character, effect, action, silent } = {}) => {
+        let result;
+        try {
+          const apply = game.dimensionalwar?.applyEffectByCallname;
+          result = apply
+            ? await apply({ character, effect, action })
+            : {
+                ok: false,
+                message: "The Dimensional War system does not support effects."
+              };
+        } catch (error) {
+          console.error("kefka-sync | Failed to apply effect from IRC:", error);
+          result = { ok: false, message: "Failed to apply the effect." };
+        }
+        if (silent) return;
+        game.kefkasync.rollDiceChannel.trigger("client-foundry-effect-result", {
+          nick,
+          target,
+          ok: result.ok,
+          message: result.message
+        });
+      }
+    );
+
+    // IRC -> Foundry: a character was KO'd (`!ko`). Removes that character's
+    // effects that have "Remove effect on KO" checked.
+    //   event:   client-foundry-ko
+    //   payload: { nick, target, character, silent }   (character = call name)
+    // Reply (unless silent) on client-foundry-effect-result: { nick, target, ok, message }
+    game.kefkasync.rollDiceChannel.bind(
+      "client-foundry-ko",
+      async ({ nick, target, character, silent } = {}) => {
+        let result;
+        try {
+          const ko = game.dimensionalwar?.koByCallname;
+          result = ko
+            ? await ko({ character })
+            : {
+                ok: false,
+                message: "The Dimensional War system does not support effects."
+              };
+        } catch (error) {
+          console.error("kefka-sync | Failed to process KO from IRC:", error);
+          result = { ok: false, message: "Failed to remove KO effects." };
+        }
+        if (silent) return;
+        game.kefkasync.rollDiceChannel.trigger("client-foundry-effect-result", {
+          nick,
+          target,
+          ok: result.ok,
+          message: result.message
+        });
+      }
+    );
+
+    // Foundry -> IRC: a character was KO'd in Foundry (HP dropped to 0 or
+    // below). The system raises `dimensionalwar.actorKO` on every client; only
+    // this (active GM) client forwards it, so IRC hears about each KO once.
+    //   event:   client-foundry-actor-ko
+    //   payload: { channel, character, name }
+    //     channel    the IRC channel from this module's "ircChannel" setting
+    //     character  the actor's call name
+    // The IRC bot runs its normal `!ko` handling in that channel for the
+    // character with that call name.
+    Hooks.on("dimensionalwar.actorKO", actor => {
+      if (game.user.id !== game.users.activeGM?.id) return;
+      if (!game.kefkasync?.rollDiceChannel?.subscribed) return;
+      const channel = game.settings.get("kefka-sync", "ircChannel") || "";
+      if (!channel) return; // no IRC channel configured
+      const character = actor.system?.callname;
+      if (!character) return; // no call name = the bot can't identify them
+      game.kefkasync.rollDiceChannel.trigger("client-foundry-actor-ko", {
+        channel,
+        character,
+        name: actor.name
+      });
+    });
+
+    // Foundry -> IRC: an Effect Library effect was turned on/off for a character.
+    // The IRC bot adds/removes the matching flag (the flag name is the effect
+    // name) without printing anything to the channel.
+    //   event:   client-foundry-actor-flag
+    //   payload: { channel, character, flag, action, rounds }
+    //     action  "on" | "off"
+    //     rounds  round count when the effect has a round/turn duration, else
+    //             null (the flag is added with no duration)
+    const sendFlag = (effect, action) => {
+      if (game.user.id !== game.users.activeGM?.id) return;
+      if (!game.kefkasync?.rollDiceChannel?.subscribed) return;
+      const actor = effect?.parent;
+      if (actor?.documentName !== "Actor") return;
+      // Only Effect Library effects map to bot flags.
+      if (!effect.getFlag("dimensionalwar", "libraryId")) return;
+      const flag = String(effect.name ?? "").trim();
+      if (!/^[\w-]+$/.test(flag)) return; // flags can't contain spaces
+      const channel = game.settings.get("kefka-sync", "ircChannel") || "";
+      const character = actor.system?.callname;
+      if (!channel || !character) return;
+      const duration = effect._source?.duration ?? {};
+      const value = Number(duration.value);
+      const timed =
+        ["rounds", "turns"].includes(duration.units) &&
+        Number.isFinite(value) &&
+        value > 0;
+      game.kefkasync.rollDiceChannel.trigger("client-foundry-actor-flag", {
+        channel,
+        character,
+        flag,
+        action,
+        rounds: action === "on" && timed ? Math.round(value) : null
+      });
+    };
+    Hooks.on("createActiveEffect", effect => {
+      if (!effect.disabled) sendFlag(effect, "on");
+    });
+    Hooks.on("deleteActiveEffect", effect => {
+      if (!effect.disabled) sendFlag(effect, "off");
+    });
+    Hooks.on("updateActiveEffect", (effect, changes) => {
+      if ("disabled" in changes) sendFlag(effect, effect.disabled ? "off" : "on");
+    });
   }
 });
 
